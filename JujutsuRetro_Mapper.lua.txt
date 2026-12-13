@@ -1,0 +1,519 @@
+--[[
+================================================================================
+ JUJUTSU: RETRO - REMOTE & BLESSING MAPPER (v1)
+ Target game : Jujutsu: RETRO (Roblox)
+ Runtime     : Luau script for Delta Client (mobile-friendly).
+               Expects: getrawmetatable, setreadonly, newcclosure,
+               getnamecallmethod, setnamecallmethod (optional),
+               setclipboard (optional, for Copy Log button).
+
+ PURPOSE
+ Zero guessed RemoteEvent names or UI paths. Captures:
+   1) Safe __namecall Remote Spy (logs RemoteEvent/RemoteFunction + arguments)
+   2) ReplicatedStorage Scanner (finds Remotes & Blessing/Card ModuleScripts)
+   3) PlayerGui Blessing UI Scanner (captures visible cards/buttons/text)
+   4) Copy Log to clipboard (mobile-friendly) + Clean Unload
+
+ STATUS
+ Written outside Roblox. Not run in-game.
+================================================================================
+--]]
+
+----------------------------------------------------------------------
+-- SERVICES & DOUBLE-EXECUTION GUARD
+----------------------------------------------------------------------
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+	Players.PlayerAdded:Wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+local GlobalEnv = (typeof(getgenv) == "function" and getgenv()) or _G
+if GlobalEnv.__JJR_MAPPER and typeof(GlobalEnv.__JJR_MAPPER.Unload) == "function" then
+	pcall(GlobalEnv.__JJR_MAPPER.Unload)
+end
+
+----------------------------------------------------------------------
+-- STATE
+----------------------------------------------------------------------
+local State = {
+	SpyEnabled = false,
+	IgnoreSyncSpam = true, -- filters high-frequency heartbeat/sync remotes by name fragment
+}
+
+local CONFIG = {
+	MaxLogLines = 80,
+	VisibleLogLines = 18,
+	MaxArgDepth = 2,
+	MaxTableKeys = 12,
+	SpamNameFragments = { "sync", "ping", "heartbeat", "replicate", "pos", "cframe", "move", "walk", "step", "camera" },
+	ScanFragments = { "bless", "card", "perk", "upgrade", "buff", "wave", "reward", "choose", "select", "pick" },
+}
+
+local Connections = {}
+local HubGui = nil
+local LogLabel = nil
+local LogLines = {}
+
+local function DisconnectKey(key)
+	local conn = Connections[key]
+	if conn then
+		pcall(function()
+			conn:Disconnect()
+		end)
+		Connections[key] = nil
+	end
+end
+
+----------------------------------------------------------------------
+-- LOGGING & SERIALIZATION
+----------------------------------------------------------------------
+local function Log(msg)
+	msg = tostring(msg)
+	print("[JJR-MAP]", msg)
+	table.insert(LogLines, msg)
+	if #LogLines > CONFIG.MaxLogLines then
+		table.remove(LogLines, 1)
+	end
+	if LogLabel then
+		local startIdx = math.max(1, #LogLines - CONFIG.VisibleLogLines + 1)
+		local slice = {}
+		for i = startIdx, #LogLines do
+			table.insert(slice, LogLines[i])
+		end
+		LogLabel.Text = table.concat(slice, "\n")
+	end
+end
+
+local function ClearLog()
+	LogLines = {}
+	if LogLabel then
+		LogLabel.Text = ""
+	end
+	Log("Log cleared.")
+end
+
+local function CopyLog()
+	local text = table.concat(LogLines, "\n")
+	if typeof(setclipboard) == "function" then
+		local ok = pcall(setclipboard, text)
+		if ok then
+			Log("Copied " .. #LogLines .. " lines to clipboard.")
+			return
+		end
+	end
+	Log("setclipboard not available; check Delta console output.")
+end
+
+local function NameMatchesAny(name, fragments)
+	local lower = string.lower(tostring(name or ""))
+	for _, frag in ipairs(fragments) do
+		if string.find(lower, frag, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local InstanceGetFullName = game.GetFullName
+local InstanceIsA = game.IsA
+
+local function FormatValue(val, depth)
+	depth = depth or 0
+	local t = typeof(val)
+	if t == "nil" then
+		return "nil"
+	elseif t == "boolean" or t == "number" then
+		return tostring(val)
+	elseif t == "string" then
+		if #val > 60 then
+			return string.format("%q", string.sub(val, 1, 60) .. "...")
+		end
+		return string.format("%q", val)
+	elseif t == "Instance" then
+		local ok, full = pcall(InstanceGetFullName, val)
+		return ok and ("Inst(" .. full .. ")") or "Inst(?)"
+	elseif t == "Vector3" then
+		return string.format("V3(%.1f,%.1f,%.1f)", val.X, val.Y, val.Z)
+	elseif t == "CFrame" then
+		local p = val.Position
+		return string.format("CF(%.1f,%.1f,%.1f)", p.X, p.Y, p.Z)
+	elseif t == "table" then
+		if depth >= CONFIG.MaxArgDepth then
+			return "{...}"
+		end
+		local parts = {}
+		local count = 0
+		for k, v in pairs(val) do
+			count = count + 1
+			if count > CONFIG.MaxTableKeys then
+				table.insert(parts, "...")
+				break
+			end
+			table.insert(parts, tostring(k) .. "=" .. FormatValue(v, depth + 1))
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	else
+		return t .. "(" .. tostring(val) .. ")"
+	end
+end
+
+local function FormatArgs(args, n)
+	if n == 0 then
+		return "()"
+	end
+	local out = {}
+	for i = 1, n do
+		table.insert(out, FormatValue(args[i], 0))
+	end
+	return "(" .. table.concat(out, ", ") .. ")"
+end
+
+----------------------------------------------------------------------
+-- SAFE REMOTE SPY (__namecall)
+----------------------------------------------------------------------
+local SpyHooked = false
+local OriginalNamecall = nil
+
+local function SetRemoteSpy(enabled)
+	State.SpyEnabled = enabled
+	if not enabled then
+		if SpyHooked and OriginalNamecall and typeof(getrawmetatable) == "function" then
+			pcall(function()
+				local mt = getrawmetatable(game)
+				if typeof(setreadonly) == "function" then
+					setreadonly(mt, false)
+				end
+				mt.__namecall = OriginalNamecall
+				if typeof(setreadonly) == "function" then
+					setreadonly(mt, true)
+				end
+			end)
+			SpyHooked = false
+			OriginalNamecall = nil
+		end
+		Log("Remote Spy: OFF")
+		return
+	end
+
+	if SpyHooked then
+		Log("Remote Spy: already ON")
+		return
+	end
+
+	if typeof(getrawmetatable) ~= "function"
+		or typeof(newcclosure) ~= "function"
+		or typeof(getnamecallmethod) ~= "function"
+	then
+		Log("Remote Spy: executor missing getrawmetatable/newcclosure/getnamecallmethod")
+		State.SpyEnabled = false
+		return
+	end
+
+	local ok, err = pcall(function()
+		local mt = getrawmetatable(game)
+		local oldNamecall = mt.__namecall
+		if typeof(setreadonly) == "function" then
+			setreadonly(mt, false)
+		end
+		mt.__namecall = newcclosure(function(self, ...)
+			local method = getnamecallmethod()
+			if State.SpyEnabled
+				and (method == "FireServer" or method == "InvokeServer")
+				and typeof(self) == "Instance"
+				and (InstanceIsA(self, "RemoteEvent") or InstanceIsA(self, "RemoteFunction"))
+			then
+				local fullName = InstanceGetFullName(self)
+				if not (State.IgnoreSyncSpam and NameMatchesAny(fullName, CONFIG.SpamNameFragments)) then
+					local argCount = select("#", ...)
+					local packed = { ... }
+					task.defer(function()
+						Log(method .. " -> " .. fullName .. " " .. FormatArgs(packed, argCount))
+					end)
+				end
+			end
+			if typeof(setnamecallmethod) == "function" then
+				setnamecallmethod(method)
+			end
+			return oldNamecall(self, ...)
+		end)
+		if typeof(setreadonly) == "function" then
+			setreadonly(mt, true)
+		end
+		OriginalNamecall = oldNamecall
+		SpyHooked = true
+	end)
+
+	if not ok then
+		State.SpyEnabled = false
+		Log("Remote Spy failed: " .. tostring(err))
+	else
+		Log("Remote Spy: ON (click a Blessing card now!)")
+	end
+end
+
+----------------------------------------------------------------------
+-- SCANNERS
+----------------------------------------------------------------------
+local function ScanRemotes()
+	Log("--- Scanning ReplicatedStorage Remotes ---")
+	local count = 0
+	for _, inst in ipairs(ReplicatedStorage:GetDescendants()) do
+		if inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") then
+			count = count + 1
+			Log("[" .. inst.ClassName .. "] " .. inst:GetFullName())
+		end
+	end
+	Log("Total Remotes in ReplicatedStorage: " .. count)
+end
+
+local function ScanBlessingModules()
+	Log("--- Scanning Blessing/Card Modules ---")
+	local count = 0
+	for _, inst in ipairs(ReplicatedStorage:GetDescendants()) do
+		if inst:IsA("ModuleScript") and NameMatchesAny(inst.Name, CONFIG.ScanFragments) then
+			count = count + 1
+			Log("[Module] " .. inst:GetFullName())
+			-- Safe read-only require attempt to inspect top-level keys
+			local ok, mod = pcall(require, inst)
+			if ok and type(mod) == "table" then
+				local keys = {}
+				local kCount = 0
+				for k in pairs(mod) do
+					kCount = kCount + 1
+					if kCount <= 15 then
+						table.insert(keys, tostring(k))
+					end
+				end
+				Log("  keys (" .. kCount .. "): " .. table.concat(keys, ", "))
+			end
+		end
+	end
+	if count == 0 then
+		Log("No matching ModuleScripts found in ReplicatedStorage.")
+	end
+end
+
+local function ScanBlessingUI()
+	Log("--- Scanning PlayerGui (Blessing/Card UI) ---")
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		Log("PlayerGui not found.")
+		return
+	end
+	local count = 0
+	for _, inst in ipairs(playerGui:GetDescendants()) do
+		if inst:IsA("TextButton") or inst:IsA("TextLabel") then
+			local txt = inst.Text or ""
+			if inst.Visible and txt ~= "" and (NameMatchesAny(inst.Name, CONFIG.ScanFragments) or NameMatchesAny(txt, CONFIG.ScanFragments)) then
+				count = count + 1
+				Log("[" .. inst.ClassName .. "] " .. inst:GetFullName() .. " | Text=" .. FormatValue(txt, 0))
+			end
+		end
+	end
+	Log("Visible matching UI elements: " .. count)
+end
+
+----------------------------------------------------------------------
+-- UNLOAD
+----------------------------------------------------------------------
+local function Unload()
+	pcall(SetRemoteSpy, false)
+	for key in pairs(Connections) do
+		DisconnectKey(key)
+	end
+	if HubGui then
+		pcall(function()
+			HubGui:Destroy()
+		end)
+		HubGui = nil
+	end
+	local playerGui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+	if playerGui then
+		local old = playerGui:FindFirstChild("JJR_Mapper")
+		if old then
+			pcall(function()
+				old:Destroy()
+			end)
+		end
+	end
+	if GlobalEnv.__JJR_MAPPER and GlobalEnv.__JJR_MAPPER.Unload == Unload then
+		GlobalEnv.__JJR_MAPPER = nil
+	end
+	print("[JJR-MAP] Unloaded cleanly.")
+end
+
+GlobalEnv.__JJR_MAPPER = { Unload = Unload }
+
+----------------------------------------------------------------------
+-- UI (mobile-friendly)
+----------------------------------------------------------------------
+local uiOk, uiErr = pcall(function()
+	local ScreenGui = Instance.new("ScreenGui")
+	ScreenGui.Name = "JJR_Mapper"
+	ScreenGui.ResetOnSpawn = false
+	ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+	HubGui = ScreenGui
+
+	local Main = Instance.new("Frame")
+	Main.Size = UDim2.new(0, 320, 0, 420)
+	Main.Position = UDim2.new(0, 20, 0, 70)
+	Main.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
+	Main.Active = true
+	Main.Parent = ScreenGui
+
+	local Title = Instance.new("TextLabel")
+	Title.Size = UDim2.new(1, -28, 0, 26)
+	Title.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
+	Title.Text = "Jujutsu: RETRO - Mapper v1"
+	Title.TextColor3 = Color3.fromRGB(255, 255, 255)
+	Title.Font = Enum.Font.SourceSansBold
+	Title.TextSize = 14
+	Title.Active = true
+	Title.Parent = Main
+
+	local MinBtn = Instance.new("TextButton")
+	MinBtn.Size = UDim2.new(0, 28, 0, 26)
+	MinBtn.Position = UDim2.new(1, -28, 0, 0)
+	MinBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 44)
+	MinBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	MinBtn.Font = Enum.Font.SourceSansBold
+	MinBtn.TextSize = 16
+	MinBtn.Text = "-"
+	MinBtn.Parent = Main
+
+	local dragging, dragStart, startPos = false, nil, nil
+	Title.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = Main.Position
+		end
+	end)
+	Connections.DragChanged = UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+	Connections.DragEnded = UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+
+	local Controls = Instance.new("ScrollingFrame")
+	Controls.Position = UDim2.new(0, 0, 0, 26)
+	Controls.Size = UDim2.new(1, 0, 0, 175)
+	Controls.CanvasSize = UDim2.new(0, 0, 0, 0)
+	Controls.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	Controls.ScrollBarThickness = 5
+	Controls.BackgroundColor3 = Color3.fromRGB(26, 26, 30)
+	Controls.BorderSizePixel = 0
+	Controls.Parent = Main
+
+	local Layout = Instance.new("UIListLayout")
+	Layout.Padding = UDim.new(0, 4)
+	Layout.SortOrder = Enum.SortOrder.LayoutOrder
+	Layout.Parent = Controls
+
+	local order = 0
+	local function NextOrder()
+		order = order + 1
+		return order
+	end
+
+	local function AddButton(text, cb)
+		local btn = Instance.new("TextButton")
+		btn.LayoutOrder = NextOrder()
+		btn.Size = UDim2.new(1, -8, 0, 26)
+		btn.BackgroundColor3 = Color3.fromRGB(45, 45, 52)
+		btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		btn.Font = Enum.Font.SourceSans
+		btn.TextSize = 14
+		btn.Text = text
+		btn.Parent = Controls
+		btn.MouseButton1Click:Connect(function()
+			local ok, err = pcall(cb)
+			if not ok then
+				Log("Error: " .. tostring(err))
+			end
+		end)
+		return btn
+	end
+
+	local function AddToggle(text, default, cb)
+		local btn = Instance.new("TextButton")
+		btn.LayoutOrder = NextOrder()
+		btn.Size = UDim2.new(1, -8, 0, 26)
+		btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		btn.Font = Enum.Font.SourceSans
+		btn.TextSize = 14
+		local state = default
+		local function refresh()
+			btn.BackgroundColor3 = state and Color3.fromRGB(55, 125, 65) or Color3.fromRGB(45, 45, 52)
+			btn.Text = text .. ": " .. (state and "ON" or "OFF")
+		end
+		refresh()
+		btn.Parent = Controls
+		btn.MouseButton1Click:Connect(function()
+			state = not state
+			refresh()
+			local ok, err = pcall(cb, state)
+			if not ok then
+				Log("Error: " .. tostring(err))
+			end
+		end)
+		return btn
+	end
+
+	AddToggle("Remote Spy (with args)", false, SetRemoteSpy)
+	AddToggle("Filter Sync/Move Spam", State.IgnoreSyncSpam, function(v)
+		State.IgnoreSyncSpam = v
+		Log("Spam filter: " .. (v and "ON" or "OFF"))
+	end)
+	AddButton("Scan ReplicatedStorage Remotes", ScanRemotes)
+	AddButton("Scan Blessing/Card Modules", ScanBlessingModules)
+	AddButton("Scan Blessing UI (open cards first)", ScanBlessingUI)
+	AddButton("Copy Log to Clipboard", CopyLog)
+	AddButton("Clear Log", ClearLog)
+	AddButton("Unload Mapper", Unload)
+
+	local LogFrame = Instance.new("Frame")
+	LogFrame.Position = UDim2.new(0, 0, 0, 203)
+	LogFrame.Size = UDim2.new(1, 0, 1, -203)
+	LogFrame.BackgroundColor3 = Color3.fromRGB(12, 12, 15)
+	LogFrame.Parent = Main
+
+	LogLabel = Instance.new("TextLabel")
+	LogLabel.Size = UDim2.new(1, -8, 1, -8)
+	LogLabel.Position = UDim2.new(0, 4, 0, 4)
+	LogLabel.BackgroundTransparency = 1
+	LogLabel.TextColor3 = Color3.fromRGB(170, 255, 180)
+	LogLabel.Font = Enum.Font.Code
+	LogLabel.TextSize = 11
+	LogLabel.TextXAlignment = Enum.TextXAlignment.Left
+	LogLabel.TextYAlignment = Enum.TextYAlignment.Top
+	LogLabel.TextWrapped = true
+	LogLabel.Text = ""
+	LogLabel.Parent = LogFrame
+
+	local minimized = false
+	MinBtn.MouseButton1Click:Connect(function()
+		minimized = not minimized
+		Controls.Visible = not minimized
+		LogFrame.Visible = not minimized
+		Main.Size = minimized and UDim2.new(0, 320, 0, 26) or UDim2.new(0, 320, 0, 420)
+		MinBtn.Text = minimized and "+" or "-"
+	end)
+
+	Log("Mapper v1 ready. Turn on Remote Spy before clicking a Blessing card.")
+end)
+
+if not uiOk then
+	warn("[JJR-MAP] UI failed:", uiErr)
+end
